@@ -1,0 +1,6 @@
+{
+  "name": "Project Aser: Prep 3 Science",
+  "description": "Exam-first adaptive Prep 3 Science (Official Language Schools) PWA grounded in the 12 MOE Term 1 2026-2027 Guiding Models.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
