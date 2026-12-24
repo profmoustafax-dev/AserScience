@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Loader2, Pause, Play, RotateCcw, Volume2, FileText } from 'lucide-react';
 import { apiUrl, assetUrl } from '../../lib/apiConfig';
+import { getOfflineClip, putOfflineClip } from '../../lib/offlineAudioDb';
 import { useAserStore } from '../../store/useAserStore';
 
 interface AudioWalkthroughPlayerProps {
@@ -69,16 +70,34 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
     extended.webkitPreservesPitch = true;
   };
 
-  const fetchLiveTts = async (): Promise<string> => {
-    const res = await fetch(apiUrl('/api/tts'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: scriptAr, mode }),
-    });
-    if (!res.ok) {
-      throw new Error(`TTS failed (${res.status})`);
+  const storageKey = audioFile || `script:${mode}:${scriptAr.trim().slice(0, 80)}`;
+
+  const fetchLiveTts = async (): Promise<Blob> => {
+    const ac = new AbortController();
+    const timer = window.setTimeout(() => ac.abort(), 90000);
+    try {
+      const res = await fetch(apiUrl('/api/tts'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: scriptAr,
+          mode,
+          voiceVariant: mode === 'ar-EG-rescue' ? 'Charon' : 'Orus',
+        }),
+        signal: ac.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`TTS failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      if (blob.size <= 512) throw new Error('Empty audio stream');
+      return blob;
+    } finally {
+      window.clearTimeout(timer);
     }
-    const blob = await res.blob();
+  };
+
+  const toBlobUrl = (blob: Blob): string => {
     if (blobUrlRef.current) {
       URL.revokeObjectURL(blobUrlRef.current);
     }
@@ -112,24 +131,31 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
 
     setIsLoading(true);
     try {
-      let playableUrl: string | null = null;
+      // 0. Check permanent IndexedDB offline store FIRST (0ms, iOS Safari Airplane-Mode safe!)
+      let audioBlob: Blob | null = await getOfflineClip(storageKey);
 
-      if (audioFile) {
+      // 1. Try static .m4a file as Blob (avoids iOS Safari Range cache issues!)
+      if (!audioBlob && audioFile) {
         const candidateUrl = assetUrl(audioFile);
         try {
-          const headRes = await fetch(candidateUrl, { method: 'HEAD' });
-          const ctype = headRes.headers.get('content-type') || '';
-          if (headRes.ok && (ctype.includes('audio') || ctype.includes('mp4') || ctype.includes('octet-stream'))) {
-            playableUrl = candidateUrl;
+          const res = await fetch(candidateUrl);
+          const ctype = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.ok && (ctype.includes('audio') || ctype.includes('mp4') || ctype.includes('octet-stream'))) {
+            const b = await res.blob();
+            if (b.size > 512) audioBlob = b;
           }
         } catch {
-          playableUrl = null;
+          audioBlob = null;
         }
       }
 
-      if (!playableUrl) {
-        playableUrl = await fetchLiveTts();
+      // 2. Fallback to live Vercel /api/tts
+      if (!audioBlob) {
+        audioBlob = await fetchLiveTts();
       }
+
+      void putOfflineClip(storageKey, audioBlob);
+      const playableUrl = toBlobUrl(audioBlob);
 
       el.src = playableUrl;
       el.load();
@@ -137,21 +163,6 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
       await el.play();
       setIsPlaying(true);
     } catch {
-      // If pre-generated failed to play, retry once via live TTS
-      if (audioFile && el.src && !el.src.startsWith('blob:')) {
-        try {
-          const fallbackUrl = await fetchLiveTts();
-          el.src = fallbackUrl;
-          el.load();
-          applySpeedToElement(el);
-          await el.play();
-          setIsPlaying(true);
-          setIsLoading(false);
-          return;
-        } catch {
-          // handled below
-        }
-      }
       setErrorMsg('Audio unavailable right now — open the Arabic script below to read the briefing.');
       setShowScript(true);
     } finally {

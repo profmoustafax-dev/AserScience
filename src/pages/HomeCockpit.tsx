@@ -8,6 +8,7 @@ import {
 } from '../lib/offlinePlan';
 import { useAserStore } from '../store/useAserStore';
 import { PWAInstallButton } from '../components/pwa/PWAInstallButton';
+import { OfflineAudioCard } from '../components/audio/OfflineAudioCard';
 
 export const HomeCockpit: React.FC = () => {
   const navigate = useNavigate();
@@ -164,6 +165,9 @@ export const HomeCockpit: React.FC = () => {
           })}
         </div>
       </section>
+
+      {/* Permanent IndexedDB Offline Audio Download for iPhone / PWA */}
+      <OfflineAudioCard />
 
       {/* PWA Install Button (only visible when installable) */}
       <PWAInstallButton />
