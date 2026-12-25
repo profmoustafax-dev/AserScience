@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { parseDrop } from './aser/contract';
+import { GuidedMissionHost } from './aser/GuidedMissionHost';
 import { TopBar } from './components/layout/TopBar';
 import { BottomNav } from './components/layout/BottomNav';
 import { OfflineIndicator } from './components/pwa/OfflineIndicator';
@@ -15,6 +17,10 @@ import { SealedExamRunner } from './pages/SealedExamRunner';
 export default function App() {
   const [tutorOpen, setTutorOpen] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
+
+  if (parseDrop(window.location.search)) {
+    return <GuidedMissionHost />;
+  }
 
   return (
     <HashRouter>
