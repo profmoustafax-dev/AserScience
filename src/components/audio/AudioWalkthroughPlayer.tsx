@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Loader2, Pause, Play, RotateCcw, Volume2, FileText } from 'lucide-react';
 import { apiUrl, assetUrl } from '../../lib/apiConfig';
+import { iosAudioPlayer, unlockIosAudioSync } from '../../lib/iosAudioPlayback';
 import { getOfflineClip, putOfflineClip } from '../../lib/offlineAudioDb';
 import { useAserStore } from '../../store/useAserStore';
 
@@ -24,8 +25,7 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
   const playbackRate = useAserStore((s) => s.playbackRate);
   const setPlaybackRate = useAserStore((s) => s.setPlaybackRate);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const blobUrlRef = useRef<string | null>(null);
+  const hasLoadedRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -33,42 +33,21 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
   const [duration, setDuration] = useState(0);
   const [showScript, setShowScript] = useState(false);
 
-  // Sync playbackRate + pitch preservation whenever rate changes
+  // Sync playbackRate whenever rate changes
   useEffect(() => {
-    const el = audioRef.current;
-    if (el) {
-      el.playbackRate = playbackRate;
-      const extended = el as HTMLAudioElement & {
-        preservesPitch?: boolean;
-        webkitPreservesPitch?: boolean;
-      };
-      extended.preservesPitch = true;
-      extended.webkitPreservesPitch = true;
-    }
+    iosAudioPlayer.setPlaybackRate(playbackRate);
   }, [playbackRate]);
 
   // Cleanup when audioFile or script changes
   useEffect(() => {
+    hasLoadedRef.current = false;
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
     return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-      }
-      if (blobUrlRef.current) {
-        URL.revokeObjectURL(blobUrlRef.current);
-        blobUrlRef.current = null;
-      }
+      iosAudioPlayer.stop(true);
     };
   }, [audioFile, scriptAr]);
-
-  const applySpeedToElement = (el: HTMLAudioElement) => {
-    el.playbackRate = playbackRate;
-    const extended = el as HTMLAudioElement & {
-      preservesPitch?: boolean;
-      webkitPreservesPitch?: boolean;
-    };
-    extended.preservesPitch = true;
-    extended.webkitPreservesPitch = true;
-  };
 
   const storageKey = audioFile || `script:${mode}:${scriptAr.trim().slice(0, 80)}`;
 
@@ -97,46 +76,34 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
     }
   };
 
-  const toBlobUrl = (blob: Blob): string => {
-    if (blobUrlRef.current) {
-      URL.revokeObjectURL(blobUrlRef.current);
-    }
-    const url = URL.createObjectURL(blob);
-    blobUrlRef.current = url;
-    return url;
-  };
-
   const handleTogglePlay = async () => {
+    // MUST unlock Web Audio synchronously inside user tap BEFORE any await!
+    unlockIosAudioSync();
     setErrorMsg(null);
-    const el = audioRef.current;
-    if (!el) return;
 
     if (isPlaying) {
-      el.pause();
+      iosAudioPlayer.pause();
       setIsPlaying(false);
       return;
     }
 
-    // Resume if already loaded
-    if (el.src && el.readyState >= 2 && !el.error) {
-      applySpeedToElement(el);
-      try {
-        await el.play();
+    // Resume if already loaded & paused
+    if (hasLoadedRef.current && iosAudioPlayer.isPaused()) {
+      const ok = await iosAudioPlayer.resume();
+      if (ok) {
         setIsPlaying(true);
         return;
-      } catch {
-        // Fall through to reload
       }
     }
 
     setIsLoading(true);
+    const candidateUrl = audioFile ? assetUrl(audioFile) : null;
     try {
       // 0. Check permanent IndexedDB offline store FIRST (0ms, iOS Safari Airplane-Mode safe!)
       let audioBlob: Blob | null = await getOfflineClip(storageKey);
 
-      // 1. Try static .m4a file as Blob (avoids iOS Safari Range cache issues!)
-      if (!audioBlob && audioFile) {
-        const candidateUrl = assetUrl(audioFile);
+      // 1. Try static .m4a file as Blob (decoded via Web Audio API — zero iOS blob: bug!)
+      if (!audioBlob && candidateUrl) {
         try {
           const res = await fetch(candidateUrl);
           const ctype = (res.headers.get('content-type') || '').toLowerCase();
@@ -155,13 +122,30 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
       }
 
       void putOfflineClip(storageKey, audioBlob);
-      const playableUrl = toBlobUrl(audioBlob);
+      hasLoadedRef.current = true;
 
-      el.src = playableUrl;
-      el.load();
-      applySpeedToElement(el);
-      await el.play();
-      setIsPlaying(true);
+      const started = await iosAudioPlayer.play({
+        blob: audioBlob,
+        staticUrl: candidateUrl,
+        playbackRate,
+        onDuration: (d) => setDuration(d),
+        onTimeUpdate: (t) => setCurrentTime(t),
+        onPlay: () => setIsPlaying(true),
+        onPause: () => setIsPlaying(false),
+        onEnded: () => {
+          setIsPlaying(false);
+          onComplete?.();
+        },
+        onError: () => {
+          setIsPlaying(false);
+          setErrorMsg('Audio unavailable right now — open the Arabic script below to read the briefing.');
+          setShowScript(true);
+        },
+      });
+      if (!started) {
+        setErrorMsg('Audio unavailable right now — open the Arabic script below to read the briefing.');
+        setShowScript(true);
+      }
     } catch {
       setErrorMsg('Audio unavailable right now — open the Arabic script below to read the briefing.');
       setShowScript(true);
@@ -171,27 +155,22 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
   };
 
   const handleRestart = async () => {
-    const el = audioRef.current;
-    if (!el || !el.src) {
+    unlockIosAudioSync();
+    if (!hasLoadedRef.current) {
       void handleTogglePlay();
       return;
     }
-    el.currentTime = 0;
-    applySpeedToElement(el);
-    try {
-      await el.play();
-      setIsPlaying(true);
-    } catch {
-      setIsPlaying(false);
+    iosAudioPlayer.seek(0);
+    if (!isPlaying) {
+      const ok = await iosAudioPlayer.resume();
+      if (!ok) void handleTogglePlay();
     }
   };
 
   const handleSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = Number(e.target.value);
-    if (audioRef.current) {
-      audioRef.current.currentTime = val;
-      setCurrentTime(val);
-    }
+    iosAudioPlayer.seek(val);
+    setCurrentTime(val);
   };
 
   const formatSec = (s: number) => {
@@ -203,21 +182,6 @@ export const AudioWalkthroughPlayer: React.FC<AudioWalkthroughPlayerProps> = ({
 
   return (
     <div className="rounded-xl border border-slate-700/80 bg-slate-800/80 p-3.5 space-y-3">
-      <audio
-        ref={audioRef}
-        preload="none"
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-        onLoadedMetadata={(e) => {
-          setDuration(e.currentTarget.duration);
-          applySpeedToElement(e.currentTarget);
-        }}
-        onEnded={() => {
-          setIsPlaying(false);
-          onComplete?.();
-        }}
-        onPause={() => setIsPlaying(false)}
-        onPlay={() => setIsPlaying(true)}
-      />
 
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
