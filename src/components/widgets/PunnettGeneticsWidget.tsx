@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import type { PunnettQuestion } from '../../types/science';
 import type { PunnettAnswer } from '../../lib/grading';
 
@@ -10,6 +10,50 @@ interface Props {
   showGold?: boolean;
 }
 
+/**
+ * Derive gamete headers ONLY from the student's selected Step 1 parental cross
+ * (so the grid NEVER leaks the correct parental cross before Step 1 is answered!).
+ */
+function deriveGametesFromCross(
+  cross: string | undefined,
+  topLen: number,
+  sideLen: number,
+): { top: string[]; side: string[] } {
+  const blanks = {
+    top: Array.from({ length: topLen }, () => '?'),
+    side: Array.from({ length: sideLen }, () => '?'),
+  };
+  if (!cross) return blanks;
+  const parts = cross.split(/[×x]/i).map((p) => p.trim()).filter(Boolean);
+  if (parts.length !== 2) return blanks;
+
+  const extractGametes = (parent: string, count: number): string[] => {
+    if (parent.length === 2 && count === 2) {
+      return [parent[0], parent[1]];
+    }
+    if (parent.length === 4 && count === 4) {
+      return [
+        `${parent[0]}${parent[2]}`,
+        `${parent[1]}${parent[2]}`,
+        `${parent[0]}${parent[3]}`,
+        `${parent[1]}${parent[3]}`,
+      ];
+    }
+    if (parent.length === 4 && count === 1) {
+      return [`${parent[0]}${parent[2]}`];
+    }
+    if (parent.length === 2 && count === 1) {
+      return [parent[0]];
+    }
+    return Array.from({ length: count }, () => '?');
+  };
+
+  return {
+    top: extractGametes(parts[0], topLen),
+    side: extractGametes(parts[1], sideLen),
+  };
+}
+
 export const PunnettGeneticsWidget: React.FC<Props> = ({
   question,
   value,
@@ -19,6 +63,18 @@ export const PunnettGeneticsWidget: React.FC<Props> = ({
 }) => {
   const [activeCell, setActiveCell] = useState<string>('0-0');
   const cells = value.cells ?? {};
+
+  // Show official gametes ONLY on gold review; otherwise derive from student's Step 1 pick (or '?' if none picked)
+  const displayedGametes = useMemo(() => {
+    if (showGold) {
+      return { top: question.topGametes, side: question.sideGametes };
+    }
+    return deriveGametesFromCross(
+      value.parentCross,
+      question.topGametes.length,
+      question.sideGametes.length,
+    );
+  }, [showGold, value.parentCross, question.topGametes, question.sideGametes]);
 
   const handleAssignCell = (genotype: string) => {
     if (disabled) return;
@@ -77,6 +133,11 @@ export const PunnettGeneticsWidget: React.FC<Props> = ({
         <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">
           Step 2 · Fill Offspring Genotypes (Tap Cell → Tap Allele Pair)
         </div>
+        {!value.parentCross && !showGold && (
+          <div className="text-xs text-amber-300/90">
+            Select Parental Cross in Step 1 first to split gametes into the table headers.
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-center">
             <thead>
@@ -84,10 +145,12 @@ export const PunnettGeneticsWidget: React.FC<Props> = ({
                 <th className="p-2 text-xs text-slate-400 font-semibold border border-slate-800 bg-slate-900/80 w-16">
                   G
                 </th>
-                {question.topGametes.map((g, c) => (
+                {displayedGametes.top.map((g, c) => (
                   <th
                     key={`top-${c}`}
-                    className="p-2 text-sm font-mono-num font-bold text-sky-300 border border-slate-800 bg-slate-900/80"
+                    className={`p-2 text-sm font-mono-num font-bold border border-slate-800 bg-slate-900/80 ${
+                      g === '?' ? 'text-slate-500' : 'text-sky-300'
+                    }`}
                   >
                     {g}
                   </th>
@@ -95,12 +158,16 @@ export const PunnettGeneticsWidget: React.FC<Props> = ({
               </tr>
             </thead>
             <tbody>
-              {question.sideGametes.map((sg, r) => (
+              {displayedGametes.side.map((sg, r) => (
                 <tr key={`row-${r}`}>
-                  <th className="p-2 text-sm font-mono-num font-bold text-emerald-300 border border-slate-800 bg-slate-900/80">
+                  <th
+                    className={`p-2 text-sm font-mono-num font-bold border border-slate-800 bg-slate-900/80 ${
+                      sg === '?' ? 'text-slate-500' : 'text-emerald-300'
+                    }`}
+                  >
                     {sg}
                   </th>
-                  {question.topGametes.map((_, c) => {
+                  {displayedGametes.top.map((_, c) => {
                     const key = `${r}-${c}`;
                     const val = cells[key] ?? '';
                     const expected = question.expectedCells[r]?.[c];

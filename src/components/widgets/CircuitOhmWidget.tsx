@@ -101,7 +101,7 @@ export const CircuitOhmWidget: React.FC<Props> = ({
             </label>
             <input
               type="text"
-              inputMode="decimal"
+              inputMode="text"
               disabled={disabled}
               value={value.numericValue ?? ''}
               onFocus={() => setActiveField('A')}
@@ -148,7 +148,7 @@ export const CircuitOhmWidget: React.FC<Props> = ({
             <div className="flex items-center gap-2">
               <input
                 type="text"
-                inputMode="decimal"
+                inputMode="text"
                 disabled={disabled}
                 value={value.partBValue ?? ''}
                 onFocus={() => setActiveField('B')}

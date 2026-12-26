@@ -24,14 +24,47 @@ export interface GradeResult {
 function normalizeText(input: string): string {
   return input
     .toLowerCase()
+    .replace(/(\d),(?=\d)/g, '$1')
     .replace(/₂/g, '2')
     .replace(/₃/g, '3')
     .replace(/₄/g, '4')
     .replace(/²⁺/g, '2+')
+    .replace(/⁺/g, '+')
     .replace(/⁻/g, '-')
-    .replace(/[^a-z0-9+.\s]/g, ' ')
+    .replace(/['’]/g, '')
+    .replace(/[^a-z0-9+.\s-]/g, ' ')
+    .replace(/(?<!\d)\.|\.(?!\d)/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const NEGATION_WORDS = new Set([
+  'no',
+  'not',
+  'never',
+  'neither',
+  'nor',
+  'without',
+  'zero',
+  'none',
+  'nothing',
+  'dont',
+  'doesnt',
+  'didnt',
+  'wont',
+  'cant',
+  'cannot',
+  'isnt',
+  'arent',
+  'wasnt',
+  'werent',
+  'hasnt',
+  'havent',
+]);
+
+function isNegativeKeyword(normalizedKw: string): boolean {
+  const words = normalizedKw.split(' ').filter(Boolean);
+  return words.some((w) => NEGATION_WORDS.has(w) || w === 'lack' || w === 'lacks' || w === 'lacking');
 }
 
 function levenshtein(a: string, b: string): number {
@@ -52,35 +85,181 @@ function levenshtein(a: string, b: string): number {
   return dp[b.length];
 }
 
-/** Checks if a student's normalized answer contains a concept keyword with minor English spelling typo tolerance */
-export function matchesKeywordFuzzy(answerRaw: string, keywordRaw: string): boolean {
+function wordMatchesFuzzy(word: string, kw: string): boolean {
+  if (word === kw) return true;
+  const maxDist = kw.length >= 8 ? 2 : kw.length >= 5 ? 1 : 0;
+  if (maxDist === 0) return false;
+  if (Math.abs(word.length - kw.length) > maxDist) return false;
+  return levenshtein(word, kw) <= maxDist;
+}
+
+function isNegatedAt(ansWords: string[], matchStartIdx: number): boolean {
+  const windowStart = Math.max(0, matchStartIdx - 3);
+  for (let i = windowStart; i < matchStartIdx; i++) {
+    if (NEGATION_WORDS.has(ansWords[i])) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks if a student's normalized answer contains a concept keyword with minor English spelling
+ * typo tolerance, optional strict word-order enforcement, and negation guarding for positive keywords.
+ */
+export function matchesKeywordFuzzy(
+  answerRaw: string,
+  keywordRaw: string,
+  options?: { strictOrder?: boolean; skipNegationCheck?: boolean },
+): boolean {
   const answer = normalizeText(answerRaw);
   const keyword = normalizeText(keywordRaw);
   if (!answer || !keyword) return false;
 
-  if (answer.includes(keyword)) return true;
-
   const ansWords = answer.split(' ').filter(Boolean);
   const keyWords = keyword.split(' ').filter(Boolean);
+  if (ansWords.length === 0 || keyWords.length === 0) return false;
 
-  if (keyWords.length === 1) {
-    const kw = keyWords[0];
-    const maxDist = kw.length >= 8 ? 2 : kw.length >= 5 ? 1 : 0;
-    return ansWords.some((w) => {
-      if (w === kw) return true;
-      if (maxDist === 0) return false;
-      if (Math.abs(w.length - kw.length) > maxDist) return false;
-      return levenshtein(w, kw) <= maxDist;
-    });
+  const checkNegation = !options?.skipNegationCheck && !isNegativeKeyword(keyword);
+
+  // Strict ordered phrase match (contiguous or allowing at most 1 filler word between tokens)
+  if (options?.strictOrder) {
+    for (let start = 0; start < ansWords.length; start++) {
+      if (!wordMatchesFuzzy(ansWords[start], keyWords[0])) continue;
+      if (checkNegation && isNegatedAt(ansWords, start)) continue;
+      let cursor = start;
+      let allMatched = true;
+      for (let k = 1; k < keyWords.length; k++) {
+        let foundNext = -1;
+        for (let step = 1; step <= 2 && cursor + step < ansWords.length; step++) {
+          if (wordMatchesFuzzy(ansWords[cursor + step], keyWords[k])) {
+            foundNext = cursor + step;
+            break;
+          }
+        }
+        if (foundNext === -1) {
+          allMatched = false;
+          break;
+        }
+        cursor = foundNext;
+      }
+      if (allMatched) return true;
+    }
+    return false;
   }
 
-  // Multi-word phrase: every content word (>= 3 chars) matches with fuzzy tolerance
+  // Single-word keyword match with negation guard
+  if (keyWords.length === 1) {
+    const kw = keyWords[0];
+    for (let i = 0; i < ansWords.length; i++) {
+      if (wordMatchesFuzzy(ansWords[i], kw)) {
+        if (checkNegation && isNegatedAt(ansWords, i)) continue;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Multi-word phrase: check contiguous/ordered match first (with negation guard)
+  for (let start = 0; start < ansWords.length; start++) {
+    if (!wordMatchesFuzzy(ansWords[start], keyWords[0])) continue;
+    if (checkNegation && isNegatedAt(ansWords, start)) continue;
+    let cursor = start;
+    let allMatched = true;
+    for (let k = 1; k < keyWords.length; k++) {
+      let foundNext = -1;
+      for (let step = 1; step <= 2 && cursor + step < ansWords.length; step++) {
+        if (wordMatchesFuzzy(ansWords[cursor + step], keyWords[k])) {
+          foundNext = cursor + step;
+          break;
+        }
+      }
+      if (foundNext === -1) {
+        allMatched = false;
+        break;
+      }
+      cursor = foundNext;
+    }
+    if (allMatched) return true;
+  }
+
+  // Fallback unordered content-word match (only when every content word appears un-negated)
   const important = keyWords.filter((w) => w.length >= 3);
-  if (important.length === 0) return answer.includes(keyword);
+  if (important.length === 0) return false;
   return important.every((kw) => {
-    const maxDist = kw.length >= 8 ? 2 : kw.length >= 5 ? 1 : 0;
-    return ansWords.some((w) => w === kw || (maxDist > 0 && Math.abs(w.length - kw.length) <= maxDist && levenshtein(w, kw) <= maxDist));
+    for (let i = 0; i < ansWords.length; i++) {
+      if (wordMatchesFuzzy(ansWords[i], kw)) {
+        if (checkNegation && isNegatedAt(ansWords, i)) continue;
+        return true;
+      }
+    }
+    return false;
   });
+}
+
+function parseChemSide(sideRaw: string): string[] {
+  return sideRaw
+    .split('+')
+    .map((term) =>
+      term
+        .replace(/\((s|l|g|aq|Δ|heat)\)/gi, '')
+        .replace(/[↑↓Δ]/g, '')
+        .replace(/\s+/g, '')
+        .toLowerCase()
+        .replace(/^1(?=[a-z])/, ''),
+    )
+    .filter((t) => t.length > 0 && t !== 'heat' && t !== 'energy')
+    .sort();
+}
+
+function sanitizeChemEquation(raw: string): string {
+  return raw
+    .split('|')[0]
+    // Strip trailing English parenthetical notes like "(Double Replacement)" while keeping state symbols / chemical groups
+    .replace(/\([a-z][a-z\s-]{2,}\)\s*$/i, '')
+    .replace(/₂/g, '2')
+    .replace(/₃/g, '3')
+    .replace(/₄/g, '4')
+    .replace(/²⁺/g, '2+')
+    .replace(/⁺/g, '+')
+    .replace(/⁻/g, '-')
+    .replace(/—\s*Δ\s*→|-->|->|=>|→/g, '=')
+    .trim();
+}
+
+/**
+ * Deterministic balanced chemical equation grader:
+ * - Splits strictly on reaction arrow (->, =>, →, =) into [reactants, products]
+ * - Splits each side on '+'
+ * - Strips state symbols (s)/(l)/(g)/(aq), gas/precipitate arrows ↑/↓, and "+ heat"
+ * - Preserves stoichiometric coefficients (2HCl, 2Na, 2H2O, etc.)
+ * - Rejects unbalanced or reversed equations!
+ */
+export function gradeChemicalEquationText(goldEquation: string, studentRaw: string): boolean {
+  const goldClean = sanitizeChemEquation(goldEquation);
+  const stuClean = sanitizeChemEquation(studentRaw);
+  if (!goldClean || !stuClean) return false;
+
+  const goldSides = goldClean.split('=');
+  const stuSides = stuClean.split('=');
+  if (goldSides.length !== 2 || stuSides.length !== 2) return false;
+
+  const goldReactants = parseChemSide(goldSides[0]);
+  const goldProducts = parseChemSide(goldSides[1]);
+  const stuReactants = parseChemSide(stuSides[0]);
+  const stuProducts = parseChemSide(stuSides[1]);
+
+  if (
+    goldReactants.length === 0 ||
+    goldProducts.length === 0 ||
+    stuReactants.length !== goldReactants.length ||
+    stuProducts.length !== goldProducts.length
+  ) {
+    return false;
+  }
+
+  return (
+    goldReactants.every((t, i) => stuReactants[i] === t) &&
+    goldProducts.every((t, i) => stuProducts[i] === t)
+  );
 }
 
 function roundHalf(val: number): number {
@@ -515,7 +694,16 @@ export function gradeEssay(q: EssayQuestion, textRaw: string | null | undefined)
   const missed: string[] = [];
 
   for (const group of q.conceptRubric) {
-    const hit = group.keywords.some((kw) => matchesKeywordFuzzy(text, kw));
+    const rejected =
+      group.rejectIf &&
+      group.rejectIf.some((bad) =>
+        matchesKeywordFuzzy(text, bad, { strictOrder: true, skipNegationCheck: true }),
+      );
+    const hit =
+      !rejected &&
+      group.keywords.some((kw) =>
+        matchesKeywordFuzzy(text, kw, { strictOrder: group.strictOrder }),
+      );
     if (hit) {
       score += group.weight;
       matched.push(group.label);

@@ -2,12 +2,16 @@ import React, { useMemo } from 'react';
 import { ARCHETYPES } from '../data/archetypes';
 import { PRACTICE_BANK, getQuestionsForArchetype } from '../data/practiceBank';
 import { ArchetypeWhiteboard } from '../components/whiteboards/ScienceWhiteboards';
+import { QuestionDiagram } from '../components/whiteboards/QuestionDiagrams';
 import { AudioWalkthroughPlayer } from '../components/audio/AudioWalkthroughPlayer';
 import {
+  gradeChemicalEquationText,
+  gradeEquation,
   gradeEssay,
   gradeGraphCompare,
   gradeShortCorrect,
 } from '../lib/grading';
+import { useAserStore } from '../store/useAserStore';
 import { parseDrop } from './contract';
 import {
   GuidedMissionWizard,
@@ -18,51 +22,7 @@ import {
   type WizardLessonBundle,
   type WizardQuestion,
 } from './GuidedMissionWizard';
-import type { ArchetypeSpec, EquationQuestion, ScienceQuestion } from '../types/science';
-
-function normalizeChemEquation(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/₂/g, '2')
-    .replace(/₃/g, '3')
-    .replace(/₄/g, '4')
-    .replace(/²⁺/g, '2+')
-    .replace(/⁻/g, '-')
-    .replace(/\((s|l|g|aq)\)/g, '')
-    .replace(/[↑↓Δ]/g, '')
-    .replace(/-->|->|=>|→|=/g, '=')
-    .replace(/\+\s*heat/g, '')
-    .replace(/\s+/g, '')
-    .trim();
-}
-
-function checkBalancedEquationText(q: EquationQuestion, raw: string): boolean {
-  const norm = normalizeChemEquation(raw);
-  if (!norm || norm.length < 5) return false;
-
-  // Match against gold equation (before any pipe '|' notes)
-  const goldMain = normalizeChemEquation(q.goldEquation.split('|')[0].split('(')[0]);
-  if (norm === goldMain) return true;
-
-  // Verify every required pick slot token (coefficients + formulas) appears in normalized student equation
-  const pickSlots = q.equationSlots.filter(
-    (s): s is Extract<typeof s, { type: 'pick' }> => s.type === 'pick',
-  );
-  const hasArrow = norm.includes('=');
-  const allPicksPresent = pickSlots.every((slot) => {
-    const cleanExpected = normalizeChemEquation(slot.correct);
-    return cleanExpected ? norm.includes(cleanExpected) : true;
-  });
-
-  // Also ensure key static chemical formulas appear
-  const staticFormulas = q.equationSlots
-    .filter((s): s is Extract<typeof s, { type: 'static' }> => s.type === 'static')
-    .map((s) => normalizeChemEquation(s.text).replace(/[+=]/g, ''))
-    .filter((tok) => /[a-z]/.test(tok) && tok !== 'heat');
-  const allStaticsPresent = staticFormulas.every((f) => norm.includes(f));
-
-  return hasArrow && allPicksPresent && allStaticsPresent;
-}
+import type { ArchetypeSpec, ScienceQuestion } from '../types/science';
 
 function scienceQToWizardQuestion(
   q: ScienceQuestion,
@@ -79,6 +39,7 @@ function scienceQToWizardQuestion(
       formatBadge: 'MCQ',
       kind: 'mcq',
       dir: 'ltr',
+      visual: q.diagramKey ? <QuestionDiagram diagramKey={q.diagramKey} /> : undefined,
       context: q.sourceTag,
       prompt: q.prompt,
       options,
@@ -100,6 +61,70 @@ function scienceQToWizardQuestion(
   }
 
   if (q.kind === 'equation') {
+    if (q.redoxAsk) {
+      const pickSlots = q.equationSlots.filter(
+        (s): s is Extract<typeof s, { type: 'pick' }> => s.type === 'pick',
+      );
+      const steps: Array<{ id: string; label: string; options: string[]; dir: 'ltr' }> = [
+        {
+          id: 'reactionType',
+          label: '1) Select the Reaction Type:',
+          options: shuffleArray(q.reactionTypeOptions),
+          dir: 'ltr',
+        },
+        ...pickSlots.map((slot) => ({
+          id: `slot:${slot.id}`,
+          label: `Balance / Complete (${slot.label}):`,
+          options: shuffleArray(slot.options),
+          dir: 'ltr' as const,
+        })),
+        {
+          id: 'oxidizingAgent',
+          label: 'Oxidizing Agent (gains e⁻ / gives O):',
+          options: shuffleArray(q.redoxAsk.oxidizingOptions),
+          dir: 'ltr',
+        },
+        {
+          id: 'reducingAgent',
+          label: 'Reducing Agent (loses e⁻ / takes O):',
+          options: shuffleArray(q.redoxAsk.reducingOptions),
+          dir: 'ltr',
+        },
+      ];
+      return {
+        id: `${baseId}-${tag}`,
+        baseId,
+        formatBadge: 'Redox Equation',
+        kind: 'multi_step',
+        dir: 'ltr',
+        context: q.sourceTag,
+        prompt: q.prompt,
+        steps,
+        hint: q.trapFeedbackAr,
+        grade: (ans: WizardAnswer) => {
+          const ms = ans.multiStep ?? {};
+          const slotValues: Record<string, string> = {};
+          for (const slot of pickSlots) {
+            if (ms[`slot:${slot.id}`]) slotValues[slot.id] = ms[`slot:${slot.id}`];
+          }
+          const res = gradeEquation(q, {
+            reactionType: ms.reactionType,
+            slotValues,
+            oxidizingAgent: ms.oxidizingAgent,
+            reducingAgent: ms.reducingAgent,
+          });
+          return {
+            isCorrect: res.isFullCredit,
+            userAnswerDisplay: `${ms.reactionType || '—'} | Ox: ${ms.oxidizingAgent || '—'} | Red: ${ms.reducingAgent || '—'}`,
+            modelAnswerDisplay: `${q.correctReactionType} | ${q.goldEquation} | Ox: ${q.redoxAsk!.correctOxidizing}, Red: ${q.redoxAsk!.correctReducing}`,
+            whyRight: res.feedbackAr,
+            whyWrong: res.feedbackAr,
+            explanation: q.trapFeedbackAr,
+          };
+        },
+      };
+    }
+
     const typeOpts = shuffleArray(q.reactionTypeOptions);
     return {
       id: `${baseId}-${tag}`,
@@ -121,14 +146,14 @@ function scienceQToWizardQuestion(
         const pickedType = ans.choiceValue ?? '';
         const typedEq = (ans.text ?? '').trim();
         const typeOk = pickedType === q.correctReactionType;
-        const eqOk = checkBalancedEquationText(q, typedEq);
+        const eqOk = gradeChemicalEquationText(q.goldEquation, typedEq);
         const ok = typeOk && eqOk;
         return {
           isCorrect: ok,
           userAnswerDisplay: `${pickedType || '—'} | ${typedEq || '—'}`,
           modelAnswerDisplay: `${q.correctReactionType} | ${q.goldEquation}`,
           whyRight: `صح! المعادلة الموزونة والنوع مظبوطين 100%. ${q.trapFeedbackAr}`,
-          whyWrong: `${!typeOk ? `النوع الصح: ${q.correctReactionType}. ` : ''}${!eqOk ? `راجع وزن المعادلة. ` : ''}${q.trapFeedbackAr}`,
+          whyWrong: `${!typeOk ? `النوع الصح: ${q.correctReactionType}. ` : ''}${!eqOk ? `راجع وزن المعادلة واتجاه السهم. ` : ''}${q.trapFeedbackAr}`,
           explanation: q.trapFeedbackAr,
         };
       },
@@ -143,6 +168,7 @@ function scienceQToWizardQuestion(
       kind: 'textarea',
       dir: 'ltr',
       inputDir: 'ltr',
+      visual: q.diagramKey ? <QuestionDiagram diagramKey={q.diagramKey} /> : undefined,
       context: q.sourceTag,
       prompt: q.prompt,
       placeholder: 'Write your scientific answer in clear English...',
@@ -163,6 +189,36 @@ function scienceQToWizardQuestion(
   }
 
   if (q.kind === 'short_correct') {
+    if (q.options && q.options.length > 0 && q.correctOption) {
+      const correctIdx = Math.max(0, q.options.indexOf(q.correctOption));
+      const { options, correctIndex } = shuffleMcqOptions(q.options, correctIdx);
+      return {
+        id: `${baseId}-${tag}`,
+        baseId,
+        formatBadge: q.subType === 'odd_one_out' ? 'Odd One Out' : 'Short / Correct',
+        kind: 'mcq',
+        dir: 'ltr',
+        context: q.underlinedPhrase
+          ? `${q.sourceTag} · Underlined phrase: "${q.underlinedPhrase}"`
+          : q.sourceTag,
+        prompt: q.prompt,
+        options,
+        correctIndex,
+        hint: q.trapFeedbackAr,
+        grade: (ans: WizardAnswer) => {
+          const picked = typeof ans.mcqIndex === 'number' ? options[ans.mcqIndex] : '';
+          const res = gradeShortCorrect(q, picked);
+          return {
+            isCorrect: res.isFullCredit,
+            userAnswerDisplay: picked || '—',
+            modelAnswerDisplay: q.goldAnswerEn,
+            whyRight: res.feedbackAr,
+            whyWrong: res.feedbackAr,
+            explanation: q.trapFeedbackAr,
+          };
+        },
+      };
+    }
     return {
       id: `${baseId}-${tag}`,
       baseId,
@@ -192,14 +248,64 @@ function scienceQToWizardQuestion(
   }
 
   if (q.kind === 'circuit_ohm') {
-    const formulaOpts = shuffleArray(q.formulaOptions);
     const givenLine = q.givenPairs.map((p) => `${p.symbol} = ${p.value}`).join('  |  ');
+    if (q.partB) {
+      return {
+        id: `${baseId}-${tag}`,
+        baseId,
+        formatBadge: 'Physics 2-Part',
+        kind: 'multi_input',
+        dir: 'ltr',
+        visual: q.diagramKey ? <QuestionDiagram diagramKey={q.diagramKey} /> : undefined,
+        context: `${q.sourceTag}\nGiven: ${givenLine}\nFormula A: ${q.correctFormula} | Formula B: ${q.partB.formulaText}`,
+        prompt: q.prompt,
+        inputs: [
+          {
+            id: 'partA',
+            label: `Part (a) value:`,
+            placeholder: `Enter number...`,
+            unit: q.correctUnit,
+            dir: 'ltr',
+          },
+          {
+            id: 'partB',
+            label: `Part (b) — ${q.partB.prompt}`,
+            placeholder: `Enter number...`,
+            unit: q.partB.correctUnit,
+            dir: 'ltr',
+          },
+        ],
+        hint: q.trapFeedbackAr,
+        grade: (ans: WizardAnswer) => {
+          const rawA = (ans.multiInput?.partA ?? '').trim().replace(/[^\d.-]/g, '');
+          const rawB = (ans.multiInput?.partB ?? '').trim().replace(/[^\d.-]/g, '');
+          const numA = Number(rawA);
+          const numB = Number(rawB);
+          const aOk = Boolean(rawA) && Number.isFinite(numA) && Math.abs(numA - q.expectedValue) <= q.tolerance;
+          const bOk =
+            Boolean(rawB) &&
+            Number.isFinite(numB) &&
+            Math.abs(numB - q.partB!.expectedValue) <= q.partB!.tolerance;
+          const ok = aOk && bOk;
+          return {
+            isCorrect: ok,
+            userAnswerDisplay: `a) ${rawA || '—'} ${q.correctUnit} | b) ${rawB || '—'} ${q.partB!.correctUnit}`,
+            modelAnswerDisplay: `a) ${q.expectedValue} ${q.correctUnit} | b) ${q.partB!.expectedValue} ${q.partB!.correctUnit}`,
+            whyRight: `ممتاز! الجزئين صح 100%. ${q.goldSolution}`,
+            whyWrong: `${q.trapFeedbackAr} (${q.goldSolution})`,
+            explanation: q.goldSolution,
+          };
+        },
+      };
+    }
+    const formulaOpts = shuffleArray(q.formulaOptions);
     return {
       id: `${baseId}-${tag}`,
       baseId,
       formatBadge: 'Physics Problem',
       kind: 'combo_choice_text',
       dir: 'ltr',
+      visual: q.diagramKey ? <QuestionDiagram diagramKey={q.diagramKey} /> : undefined,
       context: `${q.sourceTag}\nGiven: ${givenLine}`,
       prompt: q.prompt,
       choiceLabel: '1) Pick the correct formula:',
@@ -254,6 +360,7 @@ function scienceQToWizardQuestion(
       formatBadge: 'Compare / Graph',
       kind: 'multi_step',
       dir: 'ltr',
+      visual: q.diagramKey ? <QuestionDiagram diagramKey={q.diagramKey} /> : undefined,
       context: q.sourceTag,
       prompt: q.prompt,
       steps,
@@ -430,5 +537,20 @@ export const GuidedMissionHost: React.FC = () => {
   }, [params]);
 
   if (!params || !lesson) return null;
-  return <GuidedMissionWizard params={params} lesson={lesson} />;
+  const targetArch = ARCHETYPES.find((a) => a.id === lesson.archetypeId) ?? ARCHETYPES[0];
+  return (
+    <GuidedMissionWizard
+      params={params}
+      lesson={lesson}
+      onRecordVerified={(attempts, passes) => {
+        if (attempts <= 0) return;
+        useAserStore.getState().recordAttempt({
+          archetypeId: targetArch.id,
+          earnedRatio: passes / attempts,
+          markWeight: targetArch.examMarksWeight,
+          rescueId: targetArch.rescueId,
+        });
+      }}
+    />
+  );
 };

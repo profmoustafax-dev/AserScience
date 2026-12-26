@@ -187,6 +187,10 @@ export interface EssayQuestion {
     label: string;
     weight: number; // sum = 2.0
     keywords: string[]; // any fuzzy match satisfies this concept group
+    /** When true, requires exact ordered phrase match (prevents swapped-agent false positives) */
+    strictOrder?: boolean;
+    /** Normalized contradictory phrases that invalidate this concept group (e.g. swapped redox agents) */
+    rejectIf?: string[];
   }>;
   goldAnswerEn: string;
   trapFeedbackAr: string;
