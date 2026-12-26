@@ -1,4 +1,5 @@
 import type { ArchetypeId, ScienceQuestion } from '../types/science';
+import { WAVE2_SCIENCE_QUESTIONS } from './wave2PracticeBank';
 
 /**
  * Practice Bank grounded strictly in MOE Models 1–10 + Unseen Isomorphic Variants.
@@ -1097,6 +1098,7 @@ export const PRACTICE_BANK: ScienceQuestion[] = [
     goldAnswerEn: 'It means it takes 5000 years for half of the nuclei of the radioactive element in a sample to decay.',
     trapFeedbackAr: 'تعريف الـ Half-life ثابت: It takes 5000 years for half the nuclei of the radioactive element to decay.',
   },
+  ...WAVE2_SCIENCE_QUESTIONS,
 ];
 
 export function getQuestionsForArchetype(id: ArchetypeId): ScienceQuestion[] {
